@@ -1,0 +1,49 @@
+#!/bin/zsh
+# SyncTeX forward search for PKS PDF View (Skim's displayline-compatible arguments).
+#   pkspdfview-displayline [-g] LINE PDFFILE [TEXSOURCEFILE]
+#   -g  open in the background (don't activate the viewer)
+emulate -L zsh
+setopt err_exit
+
+background=0
+while [[ "$1" == -* ]]; do
+  case "$1" in
+    -g|--background) background=1 ;;
+    -r|--revert) ;;                       # accepted for Skim compatibility; reload is automatic
+    -h|--help) sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) print -u2 "unknown option: $1"; exit 1 ;;
+  esac
+  shift
+done
+
+(( $# >= 2 )) || { print -u2 "usage: ${0:t} [-g] LINE PDFFILE [TEXSOURCEFILE]"; exit 1 }
+
+line=$1
+pdf=${2:A}
+if [[ -n "$3" ]]; then
+  source=${3:A}
+else
+  source=${pdf:r}.tex
+fi
+
+[[ -f "$pdf" ]] || { print -u2 "no such file: $pdf"; exit 1 }
+
+urlencode() {
+  local LC_ALL=C s=$1 out= c
+  for (( i = 1; i <= ${#s}; i++ )); do
+    c=${s[i]}
+    case $c in
+      [a-zA-Z0-9.~_/-]) out+=$c ;;
+      *) out+=$(printf '%%%02X' "'$c") ;;
+    esac
+  done
+  print -rn -- $out
+}
+
+url="pkspdfview://forward?line=${line}&pdf=$(urlencode $pdf)&source=$(urlencode $source)&background=${background}"
+
+if (( background )); then
+  open -g "$url"
+else
+  open "$url"
+fi
