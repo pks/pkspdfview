@@ -302,7 +302,12 @@ nonisolated struct SyncTeXIndex: Sendable {
         for (pageIndex, records) in pages.enumerated() {
             var rects: [CGRect] = []
             var usedParents = Set<Int32>()
-            for r in records where tags.contains(r.tag) && r.line == target && r.kind != .vbox {
+            let matches = records.filter { tags.contains($0.tag) && $0.line == target && $0.kind != .vbox }
+            // Prefer content (glyphs, kerns, glue, math): a box can carry the line number of
+            // something it merely contains, e.g. the middle row of a matrix, whose parent box is
+            // the whole display. Fall back to boxes when the line produced only boxes.
+            let content = matches.filter { !$0.kind.isBox }
+            for r in content.isEmpty ? matches : content {
                 if r.parent >= 0 {
                     // Highlight the whole typeset line that contains this record.
                     if usedParents.insert(r.parent).inserted {

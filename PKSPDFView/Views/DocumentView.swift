@@ -28,6 +28,11 @@ struct DocumentView: View {
         .animation(.snappy, value: model.toast)
         .animation(.snappy(duration: 0.2), value: model.findVisible)
         .toolbar { toolbarContent }
+        .sheet(item: $model.commentRequest, onDismiss: { model.cancelComment() }) { request in
+            CommentSheet(request: request,
+                         onSave: { model.finishComment($0) },
+                         onCancel: { model.cancelComment() })
+        }
         .onChange(of: model.pageIndex, initial: true) { syncPageText() }
         .onChange(of: model.pageCount) { syncPageText() }
     }
@@ -89,6 +94,14 @@ struct DocumentView: View {
             }
             .tint(model.markerColor.color)
             .help("Text marker: selected text is highlighted (⌃⌘H)")
+        }
+
+        ToolbarItem {
+            Toggle(isOn: $model.commentToolEnabled) {
+                Label("Comment", systemImage: "text.bubble")
+            }
+            .tint(model.markerColor.color)
+            .help("Comment tool: selected text is highlighted and gets a comment in the margin (⌃⌘C)")
         }
 
         ToolbarItem {
@@ -197,6 +210,51 @@ struct FindBar: View {
             Text("\(current + 1) of \(model.findMatchCount)\(model.findSearching || model.findCapped ? "+" : "")")
         } else {
             Text("\(model.findMatchCount)")
+        }
+    }
+}
+
+/// Writes or edits the comment on a highlight.
+struct CommentSheet: View {
+    let request: ViewerModel.CommentRequest
+    let onSave: (String) -> Void
+    let onCancel: () -> Void
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(request.isNew ? "Comment" : "Edit Comment")
+                .font(.headline)
+            Text("“\(request.quote.replacingOccurrences(of: "\n", with: " "))”")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .truncationMode(.middle)
+            TextEditor(text: $text)
+                .font(.body)
+                .frame(minHeight: 90)
+                .scrollContentBackground(.hidden)
+                .padding(4)
+                .background(.background.secondary, in: .rect(cornerRadius: 6))
+                .focused($focused)
+            HStack {
+                Text("⌘↩ to save. An empty comment leaves a plain highlight.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Cancel", role: .cancel) { onCancel() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { onSave(text) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 420)
+        .onAppear {
+            text = request.text
+            focused = true
         }
     }
 }

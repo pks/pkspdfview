@@ -131,6 +131,11 @@ struct AppCommands: Commands {
             Button("Highlight Selection") { state.model?.markCurrentSelection() }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
             Divider()
+            Toggle("Comment Tool", isOn: commentToolBinding)
+                .keyboardShortcut("c", modifiers: [.command, .control])
+            Button("Highlight Selection with Comment…") { state.model?.commentOnCurrentSelection() }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+            Divider()
             Picker("Marker Color", selection: colorBinding) {
                 ForEach(MarkerColor.allCases) { color in
                     Text(color.title).tag(color)
@@ -145,6 +150,10 @@ struct AppCommands: Commands {
 
     private var markerBinding: Binding<Bool> {
         Binding { state.model?.markerEnabled ?? false } set: { state.model?.markerEnabled = $0 }
+    }
+
+    private var commentToolBinding: Binding<Bool> {
+        Binding { state.model?.commentToolEnabled ?? false } set: { state.model?.commentToolEnabled = $0 }
     }
 
     private var colorBinding: Binding<MarkerColor> {

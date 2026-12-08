@@ -6,6 +6,8 @@ Built with SwiftUI (window content, toolbar, menus, settings), PDFKit (rendering
 annotations), AppKit `NSDocument` (open/save/autosave/recents, file presenting) and Swift 6
 strict concurrency with main-actor default isolation. No third-party dependencies.
 
+![Text marker, the comment tool with notes in the page margins, find, forward search flashing single matrix rows, and a rebuild whose changed lines stay marked until each is clicked](docs/demo.gif)
+
 ## Features
 
 - **Single page** (⌘1) and **continuous scroll** (⌘2) views; zoom (⌘+ / ⌘- / ⌘0 actual size / ⌘9 fit).
@@ -14,10 +16,30 @@ strict concurrency with main-actor default isolation. No third-party dependencie
 - **Text marker** (⌃⌘H or the highlighter button): every text selection becomes a highlight in
   the chosen color. ⇧⌘H highlights the current selection. Right-click a highlight to remove it or
   change its color. Undo/redo works. Highlights are saved into the PDF (autosave, or ⌘S).
+- **Comments** (⌃⌘C or the speech-bubble button): the comment tool turns every text selection
+  into a highlight and asks for a comment (⌘↩ saves). ⇧⌘C comments on the current selection;
+  right-click a highlight to add, edit or remove its comment. Comments appear as notes in the
+  page margin nearer to the highlight, connected by a thin line. Double-click a note to edit it.
+  They are saved in the PDF's standard `/Contents` field (shown by other viewers too) and, for
+  LaTeX output, in the sidecar below, together with the quoted text and the source line, so an
+  LLM can read them.
+- **Highlights survive recompiles**: a LaTeX build replaces the PDF and every annotation in it.
+  For PDFs with SyncTeX data, each highlight is also anchored to its source line and its text,
+  in `<name>.highlights.json` next to the PDF: a [W3C Web Annotation](https://www.w3.org/TR/annotation-model/)
+  collection, where each highlight targets the PDF (quote with prefix/suffix, plus an RFC 8118
+  `page=…&viewrect=…` fragment) and the TeX source (RFC 5147 `line=…` fragment plus the line's
+  text), with its color as a CSS rule and its comment as a `TextualBody`. After a rebuild (or
+  when the PDF is opened again) the source line is found again by its content, even if lines
+  were added above it. Forward search places it in the new PDF, and the highlight goes on the
+  same text there, using the surrounding words to pick the right occurrence. A highlight whose
+  text is gone (e.g. commented out) is reported once and kept in the sidecar; it comes back
+  when its text does. Renaming the PDF takes the sidecar along.
 - **Auto-reload** when the PDF changes on disk (e.g. after `latexmk`), keeping page, zoom and scroll
   position. Text lines that are new or changed since the previous version get a subtle pink, dashed
   highlight that fades after about a second — or, with *Keep change highlights until clicked* in
-  Settings, stays until you click in the document.
+  Settings, each one stays (following scrolling and zooming) until you click it.
+- **Remembers where you were**: reopening a PDF goes back to the page, position and zoom it had
+  when it was closed.
 - **Multiple PDFs** open side by side, each in its own window (no window tabs).
 - **Find** (⌘F): matches are highlighted as you type, the current one in orange. Return / ⌘G for
   the next match, ⇧Return / ⇧⌘G for the previous, ⌘E searches for the selected text, Esc closes.
@@ -35,8 +57,6 @@ strict concurrency with main-actor default isolation. No third-party dependencie
     (Skim-compatible arguments) scrolls to and flashes the line. It just opens
     `pkspdfview://forward?pdf=…&source=…&line=…[&background=1]`.
 
-Note: a LaTeX recompile rewrites the PDF, so highlights made on a LaTeX output are lost on the
-next build. That is inherent to storing them in the PDF.
 
 ## Build
 
@@ -70,4 +90,5 @@ PKSPDFView/Assets.xcassets  app icon (regenerate with `swift Tools/make-icon.swi
 bin/                  pkspdfview-displayline forward-search helper
 Tools/                icon generator
 Examples/             sample.tex for trying SyncTeX
+docs/                 README demo GIF
 ```

@@ -2,15 +2,18 @@ import AppKit
 import PDFKit
 
 /// PDFView with text-marker mode, ⌘-click inverse search and highlight context menus.
+/// `markerEnabled` is also on for the comment tool; the model decides what a selection becomes.
 final class MarkerPDFView: PDFView {
     /// When true, every text selection made with the mouse is turned into a highlight.
     var markerEnabled = false
 
     var onMarkSelection: ((PDFSelection) -> Void)?
-    var onMouseDown: (() -> Void)?
     var onInverseSearch: ((PDFPage, CGPoint) -> Void)?
     var onRemoveHighlight: ((PDFAnnotation) -> Void)?
     var onRecolorHighlight: ((PDFAnnotation, MarkerColor) -> Void)?
+    var onCommentSelection: ((PDFSelection) -> Void)?
+    var onEditComment: ((PDFAnnotation) -> Void)?
+    var onRemoveComment: ((PDFAnnotation) -> Void)?
 
     // MARK: Mouse
 
@@ -41,7 +44,6 @@ final class MarkerPDFView: PDFView {
         mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             if let self, event.window === self.window {
                 self.pressInDocument = self.eventHitsDocument(event)
-                if self.pressInDocument { self.onMouseDown?() }
             }
             return event
         }
@@ -149,6 +151,19 @@ final class MarkerPDFView: PDFView {
 
         if let (page, point) = pageAndPoint(for: event) {
             if let annotation = highlight(at: point, on: page) {
+                let hasComment = !(annotation.comment ?? "").isEmpty
+                let comment = NSMenuItem(title: hasComment ? "Edit Comment…" : "Add Comment…",
+                                         action: #selector(editCommentAction(_:)), keyEquivalent: "")
+                comment.target = self
+                comment.representedObject = annotation
+                items.append(comment)
+                if hasComment {
+                    let removeComment = NSMenuItem(title: "Remove Comment", action: #selector(removeCommentAction(_:)), keyEquivalent: "")
+                    removeComment.target = self
+                    removeComment.representedObject = annotation
+                    items.append(removeComment)
+                }
+
                 let remove = NSMenuItem(title: "Remove Highlight", action: #selector(removeHighlightAction(_:)), keyEquivalent: "")
                 remove.target = self
                 remove.representedObject = annotation
@@ -171,6 +186,9 @@ final class MarkerPDFView: PDFView {
                 let mark = NSMenuItem(title: "Highlight Selection", action: #selector(markSelectionAction(_:)), keyEquivalent: "")
                 mark.target = self
                 items.append(mark)
+                let comment = NSMenuItem(title: "Highlight with Comment…", action: #selector(commentSelectionAction(_:)), keyEquivalent: "")
+                comment.target = self
+                items.append(comment)
             }
 
             let sync = NSMenuItem(title: "Show in Source", action: #selector(inverseSearchAction(_:)), keyEquivalent: "")
@@ -210,6 +228,22 @@ final class MarkerPDFView: PDFView {
         clearSelection()
     }
 
+    @objc private func commentSelectionAction(_ sender: Any?) {
+        guard let selection = currentSelection else { return }
+        onCommentSelection?(selection)
+        clearSelection()
+    }
+
+    @objc private func editCommentAction(_ sender: NSMenuItem) {
+        guard let annotation = sender.representedObject as? PDFAnnotation else { return }
+        onEditComment?(annotation)
+    }
+
+    @objc private func removeCommentAction(_ sender: NSMenuItem) {
+        guard let annotation = sender.representedObject as? PDFAnnotation else { return }
+        onRemoveComment?(annotation)
+    }
+
     @objc private func inverseSearchAction(_ sender: NSMenuItem) {
         guard let (page, point) = sender.representedObject as? (PDFPage, CGPoint) else { return }
         onInverseSearch?(page, point)
@@ -217,6 +251,58 @@ final class MarkerPDFView: PDFView {
 }
 
 extension PDFAnnotation {
+    private static let commentKey = PDFAnnotationKey(rawValue: "/PKSComment")
+
+    /// A highlight's comment. While a PDF is open it is kept under a private key, not in
+    /// `/Contents`: PDFView puts a note badge on every markup annotation with contents, and the
+    /// comment is shown as a margin note instead. Saving writes it to `/Contents`, the standard
+    /// place other viewers read it from (see `withCommentsInContents`).
+    var comment: String? {
+        get {
+            let value = value(forAnnotationKey: Self.commentKey) as? String
+            return value?.isEmpty == false ? value : nil
+        }
+        set {
+            if let newValue, !newValue.isEmpty {
+                setValue(newValue as NSString, forAnnotationKey: Self.commentKey)
+            } else {
+                removeValue(forAnnotationKey: Self.commentKey)
+            }
+        }
+    }
+
+    /// Moves the `/Contents` of highlights into `comment`, e.g. after a PDF was opened.
+    static func moveHighlightContentsToComments(in pdf: PDFDocument) {
+        for i in 0..<pdf.pageCount {
+            for annotation in pdf.page(at: i)?.annotations ?? [] where annotation.type == "Highlight" {
+                guard let contents = annotation.contents, !contents.isEmpty else { continue }
+                annotation.comment = contents
+                annotation.contents = nil
+            }
+        }
+    }
+
+    /// Runs `body` with the comments of `pdf`'s highlights in `/Contents` (and the private key
+    /// removed), e.g. to write the file.
+    static func withCommentsInContents<T>(of pdf: PDFDocument, _ body: () throws -> T) rethrows -> T {
+        var moved: [(PDFAnnotation, String)] = []
+        for i in 0..<pdf.pageCount {
+            for annotation in pdf.page(at: i)?.annotations ?? [] where annotation.type == "Highlight" {
+                guard let comment = annotation.comment else { continue }
+                moved.append((annotation, comment))
+                annotation.comment = nil
+                annotation.contents = comment
+            }
+        }
+        defer {
+            for (annotation, comment) in moved {
+                annotation.contents = nil
+                annotation.comment = comment
+            }
+        }
+        return try body()
+    }
+
     /// Quadrilaterals as rectangles in page space.
     var quadRects: [CGRect] {
         guard let values = quadrilateralPoints, values.count >= 4 else { return [] }

@@ -2,7 +2,8 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-/// One open PDF. Highlights are written back into the PDF file itself.
+/// One open PDF. Highlights are written back into the PDF file itself; for LaTeX output they are
+/// also anchored in a `<name>.highlights.json` sidecar so they survive recompiles.
 final class PDFFileDocument: NSDocument {
     let model = ViewerModel()
     private var watcher: FileWatcher?
@@ -43,6 +44,11 @@ final class PDFFileDocument: NSDocument {
             controller.window?.makeFirstResponder(model.pdfView)
         }
         model.updateWindowSubtitle()
+        // Back to where the file was being read last time, once the window has its layout.
+        Task {
+            try? await Task.sleep(for: .milliseconds(60))
+            model.restoreViewport()
+        }
     }
 
     // MARK: Reading & writing
@@ -76,7 +82,8 @@ final class PDFFileDocument: NSDocument {
     }
 
     override func data(ofType typeName: String) throws -> Data {
-        guard let data = model.pdf?.dataRepresentation() else {
+        guard let pdf = model.pdf,
+              let data = PDFAnnotation.withCommentsInContents(of: pdf, { pdf.dataRepresentation() }) else {
             throw CocoaError(.fileWriteUnknown)
         }
         return data
@@ -139,7 +146,9 @@ final class PDFFileDocument: NSDocument {
         model.show(pdf, url: url)
         fileModificationDate = diskDate
         updateChangeCount(.changeCleared)
-        if hadUnsavedChanges {
+        // With SyncTeX the highlights are carried over, and the model reports any it could not
+        // keep (see ViewerModel.show and restoreHighlights).
+        if hadUnsavedChanges, !model.hasSyncTeX {
             model.showToast("Reloaded from disk — unsaved highlights were discarded")
         }
         return .reloaded

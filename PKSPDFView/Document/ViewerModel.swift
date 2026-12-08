@@ -15,7 +15,29 @@ final class ViewerModel {
     }
 
     var markerEnabled = false {
-        didSet { pdfView.markerEnabled = markerEnabled }
+        didSet {
+            if markerEnabled { commentToolEnabled = false }
+            pdfView.markerEnabled = markerEnabled || commentToolEnabled
+        }
+    }
+
+    /// The comment tool: every text selection becomes a highlight and asks for a comment.
+    var commentToolEnabled = false {
+        didSet {
+            if commentToolEnabled { markerEnabled = false }
+            pdfView.markerEnabled = markerEnabled || commentToolEnabled
+        }
+    }
+
+    /// Shown as a sheet while a comment is being written or edited.
+    var commentRequest: CommentRequest?
+
+    struct CommentRequest: Identifiable {
+        let id = UUID()
+        /// The highlighted text the comment is about.
+        let quote: String
+        let text: String
+        let isNew: Bool
     }
 
     var markerColor: MarkerColor = MarkerColor(rawValue: UserDefaults.standard.string(forKey: "markerColor") ?? "") ?? .yellow {
@@ -50,6 +72,18 @@ final class ViewerModel {
     // MARK: Non-observable
 
     @ObservationIgnored let pdfView = MarkerPDFView()
+    @ObservationIgnored private let commentOverlay = CommentOverlayProvider()
+    /// What the open comment sheet edits: new highlights (not yet in the undo history) or an
+    /// existing highlight.
+    @ObservationIgnored private var commentTarget: CommentTarget?
+
+    private enum CommentTarget {
+        /// The document is kept because `PDFPage.document` is weak: after a reload it is the only
+        /// reference to the old document, needed to place the highlights in the new one.
+        case new([(item: Placed, lines: [PDFSelection])], in: PDFDocument)
+        /// The anchor id finds the highlight again if the PDF is reloaded meanwhile.
+        case existing(PDFAnnotation, anchorID: String?)
+    }
     @ObservationIgnored weak var document: PDFFileDocument?
     @ObservationIgnored private(set) var pdf: PDFDocument?
     @ObservationIgnored private var fileURL: URL?
@@ -57,8 +91,6 @@ final class ViewerModel {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var syncFlashViews: [NSView] = []
     @ObservationIgnored private var changeFlashViews: [NSView] = []
-    /// Page index and zoom the persistent change highlights were drawn for.
-    @ObservationIgnored private var changeHighlightContext: (pageIndex: Int, scale: CGFloat, mode: PDFDisplayMode)?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     /// Text lines of the shown document, kept for change detection on the next reload.
     @ObservationIgnored private var currentLines: [TextLine]?
@@ -66,6 +98,15 @@ final class ViewerModel {
     @ObservationIgnored private var findTask: Task<Void, Never>?
     /// Page texts of the shown document, extracted lazily for find.
     @ObservationIgnored private var pageTexts: [NSString?] = []
+    /// SyncTeX anchors of the highlights, so they can be restored after a recompile.
+    /// Keyed by annotation; the annotation is kept so the identifier stays unique.
+    @ObservationIgnored private var anchors: [ObjectIdentifier: (annotation: PDFAnnotation, anchor: HighlightAnchor)] = [:]
+    /// Anchors still being placed in the shown document (carried over if it is replaced again).
+    @ObservationIgnored private var pendingAnchors: [HighlightAnchor]?
+    /// Anchors that could not be placed in the shown document (e.g. their text is commented out
+    /// for now). They stay in the sidecar and are tried again on every reload.
+    @ObservationIgnored private var orphanAnchors: [HighlightAnchor] = []
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
 
     private static var defaultViewMode: ViewMode {
         ViewMode(rawValue: UserDefaults.standard.string(forKey: "viewMode") ?? "") ?? .continuous
@@ -83,10 +124,15 @@ final class ViewerModel {
         applyViewMode()
 
         pdfView.onMarkSelection = { [weak self] in self?.mark($0) }
-        pdfView.onMouseDown = { [weak self] in self?.dismissChangeHighlights() }
         pdfView.onInverseSearch = { [weak self] page, point in self?.inverseSearch(page: page, point: point) }
         pdfView.onRemoveHighlight = { [weak self] in self?.removeHighlight($0) }
         pdfView.onRecolorHighlight = { [weak self] in self?.recolor($0, to: $1) }
+        pdfView.onCommentSelection = { [weak self] in self?.beginComment(on: $0) }
+        pdfView.onEditComment = { [weak self] in self?.editComment($0) }
+        pdfView.onRemoveComment = { [weak self] in self?.removeComment($0) }
+        commentOverlay.onEdit = { [weak self] in self?.editComment($0) }
+        commentOverlay.onRemove = { [weak self] in self?.removeComment($0) }
+        pdfView.pageOverlayViewProvider = commentOverlay
 
         let center = NotificationCenter.default
         for name in [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged, .PDFViewDocumentChanged] {
@@ -98,17 +144,103 @@ final class ViewerModel {
 
     /// Releases monitors and observers when the window's document closes.
     func tearDown() {
+        saveViewport()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         pdfView.tearDown()
         toastTask?.cancel()
         findTask?.cancel()
+        restoreTask?.cancel()
     }
 
     func fileDidMove(to url: URL) {
+        let oldURL = fileURL
         fileURL = url
         syncTeXCache = nil
         hasSyncTeX = SyncTeXIndex.syncTeXURL(for: url) != nil
+        guard let oldURL, oldURL != url else { return }
+        // Move the sidecar along, rewritten so its relative IRIs fit the new place.
+        let oldSidecar = HighlightStore.url(for: oldURL)
+        let kept = sidecarAnchors()
+        if !kept.isEmpty {
+            HighlightStore.save(kept, for: url) { self.pdf?.page(at: $0)?.bounds(for: .mediaBox) }
+            try? FileManager.default.removeItem(at: oldSidecar)
+        } else if FileManager.default.fileExists(atPath: oldSidecar.path) {
+            try? FileManager.default.moveItem(at: oldSidecar, to: HighlightStore.url(for: url))
+        }
+    }
+
+    // MARK: Viewport memory
+
+    /// Where a file was being read: the page point at the center of the view, and the zoom.
+    struct SavedViewport: Codable {
+        var page: Int
+        var x: Double
+        var y: Double
+        var scale: Double
+        var autoScales: Bool
+        var date = Date()
+    }
+
+    private static let viewportsKey = "viewports"
+    /// The saved viewport is applied once, when the window first appears, and not after the
+    /// user (or a forward search) has already moved.
+    @ObservationIgnored private var viewportRestorePending = true
+    private static let maxSavedViewports = 200
+
+    private func currentViewport() -> SavedViewport? {
+        guard let pdf else { return nil }
+        let center = CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY)
+        guard let page = pdfView.page(for: center, nearest: true) else { return nil }
+        let point = pdfView.convert(center, to: page)
+        return SavedViewport(page: pdf.index(for: page), x: point.x, y: point.y,
+                             scale: pdfView.scaleFactor, autoScales: pdfView.autoScales)
+    }
+
+    /// Remembers the viewport of this file (e.g. when its window closes).
+    func saveViewport() {
+        guard let fileURL, let viewport = currentViewport(),
+              let data = try? JSONEncoder().encode(viewport) else { return }
+        var all = UserDefaults.standard.dictionary(forKey: Self.viewportsKey) as? [String: Data] ?? [:]
+        all[fileURL.path] = data
+        if all.count > Self.maxSavedViewports {
+            // Forget the least recently saved ones.
+            let dated = all.compactMap { key, value in
+                (try? JSONDecoder().decode(SavedViewport.self, from: value)).map { (key, $0.date) }
+            }
+            for (key, _) in dated.sorted(by: { $0.1 < $1.1 }).prefix(all.count - Self.maxSavedViewports) {
+                all[key] = nil
+            }
+        }
+        UserDefaults.standard.set(all, forKey: Self.viewportsKey)
+    }
+
+    /// Goes back to where this file was being read when it was last closed.
+    func restoreViewport() {
+        guard viewportRestorePending else { return }
+        viewportRestorePending = false
+        guard let fileURL, let pdf,
+              let data = (UserDefaults.standard.dictionary(forKey: Self.viewportsKey) as? [String: Data])?[fileURL.path],
+              let viewport = try? JSONDecoder().decode(SavedViewport.self, from: data),
+              let page = pdf.page(at: min(max(viewport.page, 0), pdf.pageCount - 1))
+        else { return }
+        if viewport.autoScales {
+            pdfView.autoScales = true
+        } else {
+            pdfView.autoScales = false
+            pdfView.scaleFactor = viewport.scale
+        }
+        pdfView.go(to: page)
+        pdfView.layoutDocumentView()
+        // Scroll so the saved page point is at the center of the view again.
+        guard let docView = pdfView.documentView, let clip = docView.enclosingScrollView?.contentView else { return }
+        let center = CGPoint(x: pdfView.bounds.midX, y: pdfView.bounds.midY)
+        let target = docView.convert(pdfView.convert(CGPoint(x: viewport.x, y: viewport.y), from: page), from: pdfView)
+        let current = docView.convert(center, from: pdfView)
+        let origin = CGPoint(x: clip.bounds.minX + target.x - current.x, y: clip.bounds.minY + target.y - current.y)
+        clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+        clip.enclosingScrollView?.reflectScrolledClipView(clip)
+        updateViewState()
     }
 
     private func applyViewMode() {
@@ -123,14 +255,6 @@ final class ViewerModel {
         }
         pageCount = pdf?.pageCount ?? 0
         scale = pdfView.scaleFactor
-
-        // Persistent change highlights are positioned for one layout; clear them when it changes.
-        if let context = changeHighlightContext,
-           abs(context.scale - pdfView.scaleFactor) > 0.001
-            || context.mode != pdfView.displayMode
-            || (pdfView.displayMode == .singlePage && context.pageIndex != pageIndex) {
-            dismissChangeHighlights()
-        }
     }
 
     // MARK: Loading
@@ -149,7 +273,24 @@ final class ViewerModel {
         let oldLines = isReload ? (currentLines ?? pdf.map(Self.textLines(of:))) : nil
         let findAnchor = currentFindAnchor()
         currentLines = nil
+        // Highlights to bring back: those of the replaced document, or, on first load, the sidecar's.
+        var carriedAnchors: [HighlightAnchor]
+        if isReload {
+            let unanchored = anchorUnanchoredHighlights()
+            carriedAnchors = sidecarAnchors()
+            if unanchored > 0, hasSyncTeX {
+                showToast(unanchored == 1 ? "Reloaded from disk — 1 highlight could not be kept"
+                                          : "Reloaded from disk — \(unanchored) highlights could not be kept")
+            }
+        } else {
+            carriedAnchors = url.map { HighlightStore.load(for: $0) { newPDF.page(at: $0)?.bounds(for: .mediaBox) } } ?? []
+        }
+        let knownOrphans = Set(orphanAnchors.map(\.id))
+        anchors = [:]
+        orphanAnchors = []
+        restoreTask?.cancel()
 
+        PDFAnnotation.moveHighlightContentsToComments(in: newPDF)
         pdf = newPDF
         pdfView.document = newPDF
 
@@ -172,6 +313,10 @@ final class ViewerModel {
         Task { _ = await syncTeXIndex() } // warm the cache
 
         pageTexts = Array(repeating: nil, count: newPDF.pageCount)
+        pendingAnchors = carriedAnchors
+        restoreTask = Task {
+            await restoreHighlights(carriedAnchors, into: newPDF, afterReload: isReload, knownOrphans: knownOrphans)
+        }
         if findVisible, !findQuery.isEmpty {
             // Re-run the search on the new document, staying near the current match.
             runFind(from: findAnchor)
@@ -213,26 +358,35 @@ final class ViewerModel {
         currentLines = newLines
         guard let inserted = Self.changedLines(old: oldLines, new: newLines) else { return }
 
+        // Page-space rects of the changed lines.
+        var changes: [(page: PDFPage, rect: CGRect)] = []
+        for line in inserted {
+            guard let page = newPDF.page(at: line.pageIndex),
+                  let bounds = page.selection(for: line.range)?.bounds(for: page),
+                  !bounds.isEmpty
+            else { continue }
+            changes.append((page, bounds))
+        }
+        dismissChangeHighlights(animated: false)
+
+        // Kept highlights live in the page overlays, which follow scrolling and zooming; each
+        // goes away when it is clicked.
+        if UserDefaults.standard.bool(forKey: Self.keepChangeHighlightsKey) {
+            commentOverlay.setChanges(changes)
+            return
+        }
+
         // PDFKit replaces its document view after a document swap; draw once that has happened.
         Task {
             try? await Task.sleep(for: .milliseconds(60))
             guard pdf === newPDF else { return }
             pdfView.layoutDocumentView()
             guard let docView = pdfView.documentView else { return }
-            let rects: [CGRect] = inserted.compactMap { line in
-                guard let page = newPDF.page(at: line.pageIndex),
-                      pdfView.displayMode != .singlePage || pdfView.currentPage == page,
-                      let bounds = page.selection(for: line.range)?.bounds(for: page),
-                      !bounds.isEmpty
-                else { return nil }
+            let rects: [CGRect] = changes.compactMap { page, bounds in
+                guard pdfView.displayMode != .singlePage || pdfView.currentPage == page else { return nil }
                 return docView.convert(pdfView.convert(bounds, from: page), from: pdfView)
             }
-            let persistent = UserDefaults.standard.bool(forKey: Self.keepChangeHighlightsKey)
-            dismissChangeHighlights(animated: false)
-            changeFlashViews = flash(rects, in: docView, style: .change, replacing: [], persistent: persistent)
-            if persistent, !rects.isEmpty {
-                changeHighlightContext = (pageIndex, pdfView.scaleFactor, pdfView.displayMode)
-            }
+            changeFlashViews = flash(rects, in: docView, style: .change, replacing: [])
         }
     }
 
@@ -259,9 +413,9 @@ final class ViewerModel {
         return inserted.isEmpty || inserted.count > 300 ? nil : inserted
     }
 
-    /// Fades out the change highlights (used when they are persistent).
+    /// Removes the change highlights of the previous reload (kept ones and fading ones).
     func dismissChangeHighlights(animated: Bool = true) {
-        changeHighlightContext = nil
+        commentOverlay.setChanges([])
         let views = changeFlashViews
         changeFlashViews = []
         guard !views.isEmpty else { return }
@@ -512,7 +666,7 @@ final class ViewerModel {
             showToast("Select some text to highlight")
             return
         }
-        mark(selection)
+        highlight(selection)   // a plain highlight, even with the comment tool on
         pdfView.clearSelection()
     }
 
@@ -522,39 +676,141 @@ final class ViewerModel {
     }
 
     func mark(_ selection: PDFSelection) {
-        let lines = selection.selectionsByLine()
-        var placed: [Placed] = []
-        for page in selection.pages {
-            let rects = lines
-                .filter { $0.pages.contains(page) }
-                .map { $0.bounds(for: page) }
-                .filter { $0.width > 0.5 && $0.height > 0.5 }
-                .map(Self.markerRect(for:))
-            guard !rects.isEmpty else { continue }
-            let bounds = rects.reduce(CGRect.null) { $0.union($1) }
-            let annotation = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
-            annotation.color = markerColor.nsColor.withAlphaComponent(0.5)
-            annotation.quadrilateralPoints = rects.flatMap { r -> [NSValue] in
-                let r = r.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
-                return [
-                    NSValue(point: CGPoint(x: r.minX, y: r.maxY)),
-                    NSValue(point: CGPoint(x: r.maxX, y: r.maxY)),
-                    NSValue(point: CGPoint(x: r.minX, y: r.minY)),
-                    NSValue(point: CGPoint(x: r.maxX, y: r.minY)),
-                ]
-            }
-            annotation.userName = NSFullUserName()
-            annotation.modificationDate = Date()
-            placed.append(Placed(page: page, annotation: annotation))
+        if commentToolEnabled {
+            beginComment(on: selection)
+        } else {
+            highlight(selection)
         }
-        guard !placed.isEmpty else { return }
-        add(placed, actionName: "Highlight")
     }
 
-    /// Selection bounds hug the glyphs; extend them a bit, mostly upwards (PDF y points up).
-    private static func markerRect(for r: CGRect) -> CGRect {
-        let h: CGFloat = r.height
-        return CGRect(x: r.minX, y: r.minY - 0.10 * h, width: r.width, height: 1.32 * h)
+    private func highlight(_ selection: PDFSelection) {
+        let placed = highlights(for: selection)
+        guard !placed.isEmpty else { return }
+        add(placed.map(\.item), actionName: "Highlight")
+        anchorNewHighlights(placed)
+    }
+
+    /// New highlight annotations (one per page) for `selection`, not yet added to the pages.
+    private func highlights(for selection: PDFSelection) -> [(item: Placed, lines: [PDFSelection])] {
+        let lines = selection.selectionsByLine()
+        let color = markerColor.highlightColor
+        var placed: [(item: Placed, lines: [PDFSelection])] = []
+        for page in selection.pages {
+            let pageLines = lines.filter { $0.pages.contains(page) }
+            guard let annotation = HighlightAnchoring.makeAnnotation(lines: pageLines, on: page, color: color)
+            else { continue }
+            placed.append((Placed(page: page, annotation: annotation), pageLines))
+        }
+        return placed
+    }
+
+    // MARK: Comments
+
+    func commentOnCurrentSelection() {
+        guard let selection = pdfView.currentSelection,
+              !(selection.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast("Select some text to comment on")
+            return
+        }
+        beginComment(on: selection)
+        pdfView.clearSelection()
+    }
+
+    /// Highlights `selection` and asks for a comment. The highlight is shown meanwhile, but
+    /// enters the document (and the undo history) only when the comment is saved.
+    func beginComment(on selection: PDFSelection) {
+        guard commentRequest == nil, let pdf else { return }
+        let placed = highlights(for: selection)
+        guard !placed.isEmpty else { return }
+        for (item, _) in placed { item.page.addAnnotation(item.annotation) }
+        commentTarget = .new(placed, in: pdf)
+        commentRequest = CommentRequest(quote: selection.string ?? "", text: "", isNew: true)
+    }
+
+    func editComment(_ annotation: PDFAnnotation) {
+        guard commentRequest == nil else { return }
+        commentTarget = .existing(annotation, anchorID: anchors[ObjectIdentifier(annotation)]?.anchor.id)
+        commentRequest = CommentRequest(quote: HighlightAnchoring.text(of: annotation),
+                                        text: annotation.comment ?? "", isNew: false)
+    }
+
+    /// Saves the comment from the sheet. An empty comment leaves a plain highlight.
+    func finishComment(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = commentTarget
+        commentTarget = nil
+        commentRequest = nil
+        switch target {
+        case .new(var placed, let old):
+            for (item, _) in placed { item.page.removeAnnotation(item.annotation) }
+            guard let pdf else { return }
+            if old !== pdf {
+                placed = carryOver(placed, from: old, into: pdf)
+            }
+            guard !placed.isEmpty else {
+                showToast("The document was reloaded and the text is gone")
+                return
+            }
+            placed[0].item.annotation.comment = text.isEmpty ? nil : text
+            add(placed.map(\.item), actionName: text.isEmpty ? "Highlight" : "Highlight with Comment")
+            anchorNewHighlights(placed)
+        case .existing(var annotation, let anchorID):
+            if annotation.page?.document !== pdf {
+                // Reloaded meanwhile: the restored copy of the highlight has the same anchor id.
+                guard let anchorID, let current = anchors.values.first(where: { $0.anchor.id == anchorID })?.annotation
+                else { return }
+                annotation = current
+            }
+            if (annotation.comment ?? "") != text { setComment(of: annotation, to: text.isEmpty ? nil : text) }
+        case nil:
+            break
+        }
+    }
+
+    /// New highlights made on a document that has since been reloaded, placed again in `pdf`
+    /// by their text (near the same page).
+    private func carryOver(_ placed: [(item: Placed, lines: [PDFSelection])], from old: PDFDocument,
+                           into pdf: PDFDocument) -> [(item: Placed, lines: [PDFSelection])] {
+        let sources = HighlightAnchoring.SourceCache()
+        return placed.compactMap { item, lines in
+            guard let anchor = HighlightAnchoring.anchor(
+                    text: lines.compactMap(\.string).joined(separator: " "),
+                    range: HighlightAnchoring.textRange(of: lines, on: item.page),
+                    lineRects: lines.map { $0.bounds(for: item.page) }, on: item.page,
+                    pageIndex: old.index(for: item.page), color: item.annotation.color, index: nil, sources: sources),
+                  let placement = HighlightAnchoring.place(anchor, in: pdf, index: nil, sources: sources,
+                                                           pageText: { self.pageText($0, of: pdf) }),
+                  let page = pdf.page(at: placement.pageIndex)
+            else { return nil }
+            let newLines = placement.selection.selectionsByLine()
+            guard let annotation = HighlightAnchoring.makeAnnotation(lines: newLines, on: page, color: anchor.nsColor)
+            else { return nil }
+            return (Placed(page: page, annotation: annotation), newLines)
+        }
+    }
+
+    /// Closes the sheet without saving; a highlight made for the comment is taken away again.
+    func cancelComment() {
+        if case .new(let placed, _) = commentTarget {
+            for (item, _) in placed { item.page.removeAnnotation(item.annotation) }
+        }
+        commentTarget = nil
+        commentRequest = nil
+    }
+
+    func removeComment(_ annotation: PDFAnnotation) {
+        setComment(of: annotation, to: nil)
+    }
+
+    private func setComment(of annotation: PDFAnnotation, to text: String?) {
+        let previous = annotation.comment
+        annotation.comment = text
+        annotation.modificationDate = Date()
+        undoManager?.registerUndo(withTarget: self) { model in
+            model.setComment(of: annotation, to: previous)
+        }
+        undoManager?.setActionName(text == nil ? "Remove Comment" : "Edit Comment")
+        highlightsChanged()
     }
 
     func removeHighlight(_ annotation: PDFAnnotation) {
@@ -563,12 +819,13 @@ final class ViewerModel {
     }
 
     func recolor(_ annotation: PDFAnnotation, to color: MarkerColor) {
-        setColor(of: annotation, to: color.nsColor.withAlphaComponent(0.5))
+        setColor(of: annotation, to: color.highlightColor)
     }
 
     private func setColor(of annotation: PDFAnnotation, to color: NSColor) {
-        let previous = annotation.color
+        let previous = MarkerColor.highlightColor(from: annotation.color)
         annotation.color = color
+        highlightsChanged()
         undoManager?.registerUndo(withTarget: self) { model in
             model.setColor(of: annotation, to: previous)
         }
@@ -577,6 +834,7 @@ final class ViewerModel {
 
     private func add(_ items: [Placed], actionName: String) {
         for item in items { item.page.addAnnotation(item.annotation) }
+        highlightsChanged()
         undoManager?.registerUndo(withTarget: self) { model in
             model.remove(items, actionName: actionName)
         }
@@ -585,6 +843,7 @@ final class ViewerModel {
 
     private func remove(_ items: [Placed], actionName: String) {
         for item in items { item.page.removeAnnotation(item.annotation) }
+        highlightsChanged()
         undoManager?.registerUndo(withTarget: self) { model in
             model.add(items, actionName: actionName)
         }
@@ -592,6 +851,171 @@ final class ViewerModel {
     }
 
     private var undoManager: UndoManager? { document?.undoManager }
+
+    // MARK: Highlights across recompiles
+
+    /// Anchors of the highlights currently in the document, with their current colors.
+    private func liveAnchors() -> [HighlightAnchor] {
+        guard let pdf else { return [] }
+        var result: [HighlightAnchor] = []
+        for i in 0..<pdf.pageCount {
+            for annotation in pdf.page(at: i)?.annotations ?? [] {
+                guard var anchor = anchors[ObjectIdentifier(annotation)]?.anchor else { continue }
+                anchor.color = HighlightAnchor.components(of: annotation.color)
+                anchor.comment = annotation.comment
+                result.append(anchor)
+            }
+        }
+        return result
+    }
+
+    /// Everything the sidecar holds: the placed highlights, those still being placed and those
+    /// that could not be placed.
+    private func sidecarAnchors() -> [HighlightAnchor] {
+        (pendingAnchors ?? []) + liveAnchors() + orphanAnchors
+    }
+
+    /// Anchors the highlights of the shown document that have none yet (made just before a
+    /// reload, while their anchoring was still running), using the SyncTeX data at hand.
+    /// Returns how many could not be anchored.
+    private func anchorUnanchoredHighlights() -> Int {
+        guard hasSyncTeX, let pdf else { return 0 }
+        let sources = HighlightAnchoring.SourceCache()
+        let draft = commentDraftAnnotations
+        var failed = 0
+        for i in 0..<pdf.pageCount {
+            guard let page = pdf.page(at: i) else { continue }
+            for annotation in page.annotations where HighlightAnchoring.isHighlight(annotation)
+                && anchors[ObjectIdentifier(annotation)] == nil && !draft.contains(ObjectIdentifier(annotation)) {
+                if let anchor = HighlightAnchoring.anchor(for: annotation, on: page, pageIndex: i,
+                                                          index: syncTeXCache?.index, sources: sources) {
+                    anchors[ObjectIdentifier(annotation)] = (annotation, anchor)
+                } else {
+                    failed += 1
+                }
+            }
+        }
+        return failed
+    }
+
+    /// The temporary highlights shown under an open comment sheet for a new comment.
+    private var commentDraftAnnotations: Set<ObjectIdentifier> {
+        guard case .new(let placed, _) = commentTarget else { return [] }
+        return Set(placed.map { ObjectIdentifier($0.item.annotation) })
+    }
+
+    private func highlightsChanged() {
+        saveHighlights()
+        commentOverlay.refresh()
+    }
+
+    /// Writes the sidecar file. Only for LaTeX output (with SyncTeX data): highlights in other
+    /// PDFs live in the PDF itself, which nothing else rewrites.
+    private func saveHighlights() {
+        guard let fileURL, hasSyncTeX, let pdf else { return }
+        HighlightStore.save(sidecarAnchors(), for: fileURL) { pdf.page(at: $0)?.bounds(for: .mediaBox) }
+    }
+
+    private func anchorNewHighlights(_ placed: [(item: Placed, lines: [PDFSelection])]) {
+        guard hasSyncTeX, let pdf else { return }
+        Task {
+            let index = await syncTeXIndex()
+            guard self.pdf === pdf else { return }
+            let sources = HighlightAnchoring.SourceCache()
+            for (item, lines) in placed {
+                let rects = lines.map { $0.bounds(for: item.page) }
+                guard let anchor = HighlightAnchoring.anchor(
+                    text: lines.compactMap(\.string).joined(separator: " "),
+                    range: HighlightAnchoring.textRange(of: lines, on: item.page), lineRects: rects,
+                    on: item.page, pageIndex: pdf.index(for: item.page), color: item.annotation.color,
+                    index: index, sources: sources)
+                else { continue }
+                anchors[ObjectIdentifier(item.annotation)] = (item.annotation, anchor)
+            }
+            saveHighlights()
+        }
+    }
+
+    /// Puts `carried` highlights into `newPDF` (adopting highlights it already has at the same
+    /// place) and anchors the highlights of `newPDF` that have no anchor yet.
+    /// `knownOrphans` are the ids of anchors that could not be placed in the previous document
+    /// either; losing them again is not reported.
+    private func restoreHighlights(_ carried: [HighlightAnchor], into newPDF: PDFDocument, afterReload: Bool,
+                                   knownOrphans: Set<String>) async {
+        defer {
+            // Cancelled or not LaTeX output: keep the anchors for the sidecar.
+            if pdf === newPDF, let pending = pendingAnchors {
+                orphanAnchors += pending
+                pendingAnchors = nil
+            }
+        }
+        guard hasSyncTeX else { return }
+        // LaTeX writes the .synctex file after the PDF; wait for it, or forward search would use
+        // the previous build's positions.
+        if afterReload { await waitForFreshSyncTeX() }
+        let index = await syncTeXIndex()
+        guard !Task.isCancelled, pdf === newPDF else { return }
+
+        let sources = HighlightAnchoring.SourceCache()
+        let draft = commentDraftAnnotations
+        var unplaced: [HighlightAnchor] = []
+        for anchor in carried {
+            guard let placement = HighlightAnchoring.place(anchor, in: newPDF, index: index, sources: sources,
+                                                           pageText: { self.pageText($0, of: newPDF) }),
+                  let page = newPDF.page(at: placement.pageIndex)
+            else { unplaced.append(anchor); continue }
+            let target = placement.selection.bounds(for: page)
+            if let existing = page.annotations.first(where: { candidate in
+                HighlightAnchoring.isHighlight(candidate) && anchors[ObjectIdentifier(candidate)] == nil
+                    && !draft.contains(ObjectIdentifier(candidate))
+                    && candidate.bounds.intersection(target).height > target.height * 0.5
+            }) {
+                if (existing.comment ?? "").isEmpty { existing.comment = anchor.comment }
+                anchors[ObjectIdentifier(existing)] = (existing, placement.anchor)
+                continue
+            }
+            guard let annotation = HighlightAnchoring.makeAnnotation(
+                lines: placement.selection.selectionsByLine(), on: page, color: anchor.nsColor)
+            else { unplaced.append(anchor); continue }
+            annotation.comment = anchor.comment
+            page.addAnnotation(annotation)
+            anchors[ObjectIdentifier(annotation)] = (annotation, placement.anchor)
+        }
+
+        // Highlights saved in the PDF itself, or made with another app.
+        for i in 0..<newPDF.pageCount {
+            guard let page = newPDF.page(at: i) else { continue }
+            for annotation in page.annotations where HighlightAnchoring.isHighlight(annotation)
+                && anchors[ObjectIdentifier(annotation)] == nil && !draft.contains(ObjectIdentifier(annotation)) {
+                if let anchor = HighlightAnchoring.anchor(for: annotation, on: page, pageIndex: i,
+                                                          index: index, sources: sources) {
+                    anchors[ObjectIdentifier(annotation)] = (annotation, anchor)
+                }
+            }
+        }
+        pendingAnchors = nil
+        orphanAnchors = unplaced
+        highlightsChanged()
+        let lost = unplaced.filter { !knownOrphans.contains($0.id) }.count
+        if lost > 0 {
+            showToast(lost == 1 ? "1 highlight could not be placed; it comes back when its text does"
+                                : "\(lost) highlights could not be placed; they come back when their text does")
+        }
+    }
+
+    /// Waits (up to 3 s) until the .synctex file is at least as new as the PDF.
+    private func waitForFreshSyncTeX() async {
+        guard let fileURL else { return }
+        func date(_ url: URL?) -> Date? {
+            url.flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+        }
+        for _ in 0..<15 {
+            if let pdfDate = date(fileURL), let syncDate = date(SyncTeXIndex.syncTeXURL(for: fileURL)),
+               syncDate >= pdfDate.addingTimeInterval(-0.5) { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            if Task.isCancelled { return }
+        }
+    }
 
     // MARK: SyncTeX
 
@@ -623,6 +1047,7 @@ final class ViewerModel {
 
     /// Source → PDF: scrolls to and flashes the typeset location of `file:line`.
     func forwardSearch(file: String, line: Int) async {
+        viewportRestorePending = false
         guard let index = await syncTeXIndex() else {
             showToast("No SyncTeX data found next to this PDF")
             return
@@ -673,15 +1098,13 @@ final class ViewerModel {
     }
 
     private func flash(_ rects: [CGRect], in container: NSView,
-                       style: SyncFlashView.Style, replacing previous: [NSView],
-                       persistent: Bool = false) -> [NSView] {
+                       style: SyncFlashView.Style, replacing previous: [NSView]) -> [NSView] {
         previous.forEach { $0.removeFromSuperview() }
         let views = rects.map { rect in
             let view = SyncFlashView(frame: rect.insetBy(dx: -3, dy: -2), style: style)
             container.addSubview(view)
             return view
         }
-        if persistent { return views }
         Task {
             try? await Task.sleep(for: .seconds(0.45))
             await NSAnimationContext.runAnimationGroup { context in

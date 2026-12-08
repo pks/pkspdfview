@@ -60,6 +60,19 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
     mode, zoom, text-marker annotations with undo, highlights for changed lines after a reload,
     find, and SyncTeX forward/inverse search.
   - It stores state that is not UI in `@ObservationIgnored` properties.
+- **`Document/HighlightAnchors.swift`**:
+  - `HighlightAnchor` stores a highlight's text, the text around it, its SyncTeX source line and
+    that line's content. `HighlightStore` reads and writes the `<name>.highlights.json` sidecar.
+  - The sidecar is a W3C Web Annotation `AnnotationCollection`. Keep it standard: no custom
+    fields. The PDF target uses `TextQuoteSelector` and an RFC 8118 `FragmentSelector`. The
+    source target uses an RFC 5147 `FragmentSelector` and a `TextQuoteSelector`. The color is a
+    `CssStylesheet` rule.
+  - `HighlightAnchoring` makes anchors and places them in a new build of the PDF.
+    `ViewerModel.restoreHighlights` runs after every load and reload of a PDF with SyncTeX data.
+- **`Views/CommentOverlay.swift`**: a `PDFPageOverlayViewProvider` that draws highlight comments
+  as notes in the nearer page margin, and the kept change highlights of the last reload. Each kept
+  change highlight fades out when it is clicked. Its views take clicks only on notes and change
+  highlights, so other clicks reach the PDF.
 - **`Views/MarkerPDFView.swift`**:
   - The `PDFView` subclass. It handles marker mouse handling, ⌘-click inverse search, page turns
     with the arrow keys in single-page mode, and the context menu.
@@ -84,6 +97,13 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
   documents.
 - **Draw overlays later.** PDFKit replaces its `documentView` after `pdfView.document` changes, so
   wait about 60 ms before adding overlay views (see `flashChanges`).
+- **Keep comments out of `/Contents` while a PDF is open.** PDFView draws a note badge on every
+  markup annotation with contents. Use `PDFAnnotation.comment` (a private key). Opening moves
+  `/Contents` to it, and `PDFFileDocument.data(ofType:)` writes it back with
+  `withCommentsInContents`.
+- **Wait for the new SyncTeX file before restoring highlights.** LaTeX writes the `.synctex` file
+  after the PDF. `waitForFreshSyncTeX` waits until it is at least as new as the PDF, so forward
+  search doesn't use the previous build's positions.
 - **Reload keeps the position.** Reload keeps the page, the zoom and the scroll origin of the clip
   view. Find runs again from the current match.
 

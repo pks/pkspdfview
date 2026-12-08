@@ -20,6 +20,19 @@ enum MarkerColor: String, CaseIterable, Identifiable, Codable {
 
     var color: Color { Color(nsColor: nsColor) }
 
+    /// Highlights are drawn translucent (PDFKit multiplies them onto the page).
+    nonisolated static let highlightAlpha: CGFloat = 0.5
+
+    var highlightColor: NSColor { nsColor.withAlphaComponent(Self.highlightAlpha) }
+
+    /// The color a highlight should have. PDFKit saves only RGB (`/C`, no `/CA`), so a highlight
+    /// read back from a PDF reports an opaque color; drawn as such, a new or redrawn highlight
+    /// would be twice as strong. Opaque colors therefore get the marker transparency.
+    nonisolated static func highlightColor(from color: NSColor?) -> NSColor {
+        guard let color else { return NSColor(srgbRed: 1, green: 0.9, blue: 0.2, alpha: highlightAlpha) }
+        return color.alphaComponent < 1 ? color : color.withAlphaComponent(highlightAlpha)
+    }
+
     var swatch: NSImage {
         let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
             self.nsColor.setFill()
