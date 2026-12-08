@@ -104,6 +104,12 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
 - **Wait for the new SyncTeX file before restoring highlights.** LaTeX writes the `.synctex` file
   after the PDF. `waitForFreshSyncTeX` waits until it is at least as new as the PDF, so forward
   search doesn't use the previous build's positions.
+- **Never drop an anchor from the sidecar on your own.** The sidecar holds
+  `ViewerModel.sidecarAnchors()`: the placed highlights, the ones still being placed
+  (`pendingAnchors`) and the ones that couldn't be placed (`orphanAnchors`, tried again on every
+  reload). Only the user removes a highlight. A rename moves the sidecar (`fileDidMove`).
+- **`PDFPage.document` is weak.** After a reload the old document is gone unless something holds
+  it. Keep a strong reference when you need the old document later (see `CommentTarget.new`).
 - **Reload keeps the position.** Reload keeps the page, the zoom and the scroll origin of the clip
   view. Find runs again from the current match.
 
