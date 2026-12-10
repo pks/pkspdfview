@@ -67,6 +67,16 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
     fields. The PDF target uses `TextQuoteSelector` and an RFC 8118 `FragmentSelector`. The
     source target uses an RFC 5147 `FragmentSelector` and a `TextQuoteSelector`. The color is a
     `CssStylesheet` rule.
+  - Decoding is lenient, because other programs edit the sidecar: properties with a default may
+    be left out, and `body`, `target` and `selector` may be single objects. Each annotation is
+    decoded on its own. One the app cannot map to a highlight is kept as raw JSON
+    (`ViewerModel.sidecarUnmapped`) and written back on every save.
+  - `PDFFileDocument` watches the sidecar, also for a file that appears later.
+    `ViewerModel.sidecarData` holds the bytes the window last read or wrote; any other content
+    is an external change, and `sidecarDidChange` replaces the shown highlights with the file's.
+    A missing sidecar is ignored. One that doesn't parse (`sidecarUnparsed`) is ignored too and
+    not touched until there are anchors to save; then it is first copied to
+    `<name>.highlights.json.invalid`.
   - `HighlightAnchoring` makes anchors and places them in a new build of the PDF.
     `ViewerModel.restoreHighlights` runs after every load and reload of a PDF with SyncTeX data.
 - **`Views/CommentOverlay.swift`**: a `PDFPageOverlayViewProvider` that draws highlight comments
@@ -108,6 +118,16 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
   `ViewerModel.sidecarAnchors()`: the placed highlights, the ones still being placed
   (`pendingAnchors`) and the ones that couldn't be placed (`orphanAnchors`, tried again on every
   reload). Only the user removes a highlight. A rename moves the sidecar (`fileDidMove`).
+- **Build highlights from `HighlightAnchoring.lines(of:)`, not `selectionsByLine()`.** In some
+  tables (shaded cells), PDFKit's drag selections have the right text but lines with null bounds;
+  `lines(of:)` selects such text again by its rectangle.
+- **Measure text on the layout document, not on the shown one.** Some time after PDFView shows a
+  page, PDFKit can extract its text again; then the lines of some tables (shaded cells) have no
+  bounds, and text offsets read earlier no longer fit. `PDFFileDocument.loadPDF` makes a second
+  `PDFDocument` from the same data that is never displayed (`ViewerModel.layoutPDF`,
+  `MarkerPDFView.layoutDocument`). Find text, place anchors and build highlight rectangles on its
+  pages; add the annotation to the shown page with the same index (`shownPage`). Both have the
+  same page coordinates.
 - **`PDFPage.document` is weak.** After a reload the old document is gone unless something holds
   it. Keep a strong reference when you need the old document later (see `CommentTarget.new`).
 - **Reload keeps the position.** Reload keeps the page, the zoom and the scroll origin of the clip

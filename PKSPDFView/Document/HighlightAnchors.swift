@@ -54,7 +54,7 @@ nonisolated struct HighlightAnchor: Sendable, Equatable {
 /// `commenting` instead of `highlighting`.
 /// Paths are IRIs relative to the sidecar, so the project folder can be moved.
 nonisolated enum HighlightStore {
-    private struct Collection: Codable {
+    fileprivate struct Collection: Encodable {
         var context = "http://www.w3.org/ns/anno.jsonld"
         var id: String
         var type = "AnnotationCollection"
@@ -67,14 +67,14 @@ nonisolated enum HighlightStore {
         }
     }
 
-    private struct Page: Codable {
+    fileprivate struct Page: Encodable {
         var type = "AnnotationPage"
         var startIndex = 0
         var items: [Annotation]
     }
 
-    private struct Annotation: Codable {
-        var id: String
+    fileprivate struct Annotation: Codable {
+        var id = "urn:uuid:" + UUID().uuidString.lowercased()
         var type = "Annotation"
         var motivation = "highlighting"
         var created: String?
@@ -83,26 +83,26 @@ nonisolated enum HighlightStore {
         var target: [Target]
     }
 
-    private struct Body: Codable {
+    fileprivate struct Body: Codable {
         var type = "TextualBody"
         var value: String
         var format = "text/plain"
         var purpose = "commenting"
     }
 
-    private struct Stylesheet: Codable {
+    fileprivate struct Stylesheet: Codable {
         var type = "CssStylesheet"
         var value: String
     }
 
-    private struct Target: Codable {
+    fileprivate struct Target: Codable {
         var type = "SpecificResource"
         var source: String
         var styleClass: String?
         var selector: [Selector]
     }
 
-    private struct Selector: Codable {
+    fileprivate struct Selector: Codable {
         var type: String
         var conformsTo: String?
         var value: String?
@@ -119,6 +119,16 @@ nonisolated enum HighlightStore {
         }
     }
 
+    // Lenient decoding, for sidecars written or edited by other programs: properties with a
+    // default may be left out, and `body`, `target` and `selector` may be a single object
+    // instead of an array, as the Web Annotation model allows.
+
+    fileprivate static func decodeOneOrMany<T: Decodable, K: CodingKey>(_ type: T.Type, in c: KeyedDecodingContainer<K>,
+                                                                   forKey key: K) throws -> [T]? {
+        if let many = try? c.decodeIfPresent([T].self, forKey: key) { return many }
+        return try c.decodeIfPresent(T.self, forKey: key).map { [$0] }
+    }
+
     private static let pdfFragmentSpec = "http://tools.ietf.org/rfc/rfc8118"
     private static let textFragmentSpec = "http://tools.ietf.org/rfc/rfc5147"
     private static let styleClass = "marker"
@@ -127,46 +137,78 @@ nonisolated enum HighlightStore {
         pdfURL.deletingPathExtension().appendingPathExtension("highlights.json")
     }
 
-    /// Reads the sidecar. `pageBox` gives the media box of a page, to convert PDF fragments.
-    static func load(for pdfURL: URL, pageBox: (Int) -> CGRect?) -> [HighlightAnchor] {
-        guard let data = try? Data(contentsOf: url(for: pdfURL)),
-              let collection = try? JSONDecoder().decode(Collection.self, from: data) else { return [] }
-        let base = pdfURL.deletingLastPathComponent()
-        let dates = ISO8601DateFormatter()
-        return collection.first.items.compactMap { item -> HighlightAnchor? in
-            guard let pdfTarget = item.target.first(where: { $0.source.lowercased().hasSuffix(".pdf") }),
-                  let quote = pdfTarget.selector.first(where: { $0.type == "TextQuoteSelector" }),
-                  let text = quote.exact
-            else { return nil }
-            var anchor = HighlightAnchor(text: text, before: quote.prefix, after: quote.suffix,
-                                         page: 0, bounds: .null, color: color(in: item.stylesheet?.value))
-            anchor.id = item.id
-            anchor.comment = item.body?.first(where: { $0.type == "TextualBody" })?.value
-            if let created = item.created.flatMap(dates.date(from:)) { anchor.created = created }
-            if let fragment = pdfTarget.selector.first(where: { $0.conformsTo == pdfFragmentSpec })?.value {
-                let (page, viewrect) = parsePDFFragment(fragment)
-                anchor.page = page
-                if let viewrect, let box = pageBox(page) {
-                    anchor.bounds = CGRect(x: box.minX + viewrect.minX, y: box.maxY - viewrect.minY - viewrect.height,
-                                           width: viewrect.width, height: viewrect.height)
-                }
-            }
-            if let source = item.target.first(where: { $0.source != pdfTarget.source }) {
-                anchor.file = resolve(source.source, against: base)
-                anchor.line = source.selector.first(where: { $0.conformsTo == textFragmentSpec })?.value
-                    .flatMap(parseLineFragment)
-                anchor.sourceText = source.selector.first(where: { $0.type == "TextQuoteSelector" })?.exact
-            }
-            return anchor
-        }
+    /// What a sidecar holds: the anchors, and the annotations this app cannot map to a
+    /// highlight (JSON data of an array), which are kept and written back as they are.
+    struct Contents {
+        var anchors: [HighlightAnchor] = []
+        var unmapped: Data?
     }
 
-    /// Writes the anchors, or removes the file when there are none.
-    static func save(_ anchors: [HighlightAnchor], for pdfURL: URL, pageBox: (Int) -> CGRect?) {
+    /// The contents of sidecar data, or nil if it is not an annotation collection. Each
+    /// annotation is read on its own, so one this app cannot read does not spoil the rest.
+    /// `pageBox` gives the media box of a page, to convert PDF fragments.
+    static func decode(_ data: Data, for pdfURL: URL, pageBox: (Int) -> CGRect?) -> Contents? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let first = root["first"] as? [String: Any] else { return nil }
+        let rawItems = (first["items"] as? [Any]) ?? first["items"].map { [$0] } ?? []
+        let base = pdfURL.deletingLastPathComponent()
+        let dates = ISO8601DateFormatter()
+        let decoder = JSONDecoder()
+        var contents = Contents()
+        var unmapped: [Any] = []
+        for raw in rawItems {
+            if raw is [String: Any], let itemData = try? JSONSerialization.data(withJSONObject: raw),
+               let item = try? decoder.decode(Annotation.self, from: itemData),
+               let anchor = anchor(from: item, base: base, dates: dates, pageBox: pageBox) {
+                contents.anchors.append(anchor)
+            } else {
+                unmapped.append(raw)
+            }
+        }
+        if !unmapped.isEmpty, JSONSerialization.isValidJSONObject(unmapped) {
+            contents.unmapped = try? JSONSerialization.data(withJSONObject: unmapped)
+        }
+        return contents
+    }
+
+    private static func anchor(from item: Annotation, base: URL, dates: ISO8601DateFormatter,
+                               pageBox: (Int) -> CGRect?) -> HighlightAnchor? {
+        guard let pdfTarget = item.target.first(where: { $0.source.lowercased().hasSuffix(".pdf") }),
+              let quote = pdfTarget.selector.first(where: { $0.type == "TextQuoteSelector" }),
+              let text = quote.exact
+        else { return nil }
+        var anchor = HighlightAnchor(text: text, before: quote.prefix, after: quote.suffix,
+                                     page: 0, bounds: .null, color: color(in: item.stylesheet?.value))
+        anchor.id = item.id
+        anchor.comment = item.body?.first(where: { $0.type == "TextualBody" })?.value
+        if let created = item.created.flatMap(dates.date(from:)) { anchor.created = created }
+        if let fragment = pdfTarget.selector.first(where: { $0.conformsTo == pdfFragmentSpec })?.value {
+            let (page, viewrect) = parsePDFFragment(fragment)
+            anchor.page = page
+            if let viewrect, let box = pageBox(page) {
+                anchor.bounds = CGRect(x: box.minX + viewrect.minX, y: box.maxY - viewrect.minY - viewrect.height,
+                                       width: viewrect.width, height: viewrect.height)
+            }
+        }
+        if let source = item.target.first(where: { $0.source != pdfTarget.source }) {
+            anchor.file = resolve(source.source, against: base)
+            anchor.line = source.selector.first(where: { $0.conformsTo == textFragmentSpec })?.value
+                .flatMap(parseLineFragment)
+            anchor.sourceText = source.selector.first(where: { $0.type == "TextQuoteSelector" })?.exact
+        }
+        return anchor
+    }
+
+    /// Writes the anchors and the `unmapped` annotations (see `Contents`), or removes the file
+    /// when there are none. Returns the data written (nil if the file was removed or could not
+    /// be written).
+    static func save(_ anchors: [HighlightAnchor], unmapped: Data?, for pdfURL: URL,
+                     pageBox: (Int) -> CGRect?) -> Data? {
         let target = url(for: pdfURL)
-        guard !anchors.isEmpty else {
+        let extra = unmapped.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [Any] } ?? []
+        guard !anchors.isEmpty || !extra.isEmpty else {
             try? FileManager.default.removeItem(at: target)
-            return
+            return nil
         }
         let base = pdfURL.deletingLastPathComponent()
         let pdfIRI = relativeIRI(for: pdfURL.path, base: base)
@@ -198,8 +240,20 @@ nonisolated enum HighlightStore {
             total: items.count, first: Page(items: items))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(collection) else { return }
-        try? data.write(to: target, options: .atomic)
+        guard var data = try? encoder.encode(collection) else { return nil }
+        if !extra.isEmpty {
+            guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  var first = root["first"] as? [String: Any] else { return nil }
+            first["items"] = (first["items"] as? [Any] ?? []) + extra
+            root["first"] = first
+            root["total"] = items.count + extra.count
+            guard let merged = try? JSONSerialization.data(
+                withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            else { return nil }
+            data = merged
+        }
+        guard (try? data.write(to: target, options: .atomic)) != nil else { return nil }
+        return data
     }
 
     // MARK: Encoding helpers
@@ -484,6 +538,234 @@ enum HighlightAnchoring {
         return dx + 4 * dy
     }
 
+    /// The typeset lines of `selection`, each with usable bounds. PDFKit's own drag selections
+    /// sometimes come without geometry (lines with null bounds, seen in tables with shaded
+    /// cells); such a selection is built again from its character ranges, or, failing that,
+    /// selected again by the rectangle it covers. Empty if all fails.
+    static func lines(of selection: PDFSelection) -> [PDFSelection] {
+        let lines = selection.selectionsByLine()
+        if !lines.isEmpty, lines.allSatisfy(hasGeometry) { return lines }
+        // The same text built again from its character ranges has geometry.
+        let rebuilt = selection.pages.flatMap { page -> [PDFSelection] in
+            (0..<selection.numberOfTextRanges(on: page)).compactMap { i in
+                let range = selection.range(at: i, on: page)
+                return range.length > 0 ? page.selection(for: range) : nil
+            }
+        }
+        let rebuiltLines = rebuilt.flatMap { $0.selectionsByLine() }
+        if !rebuiltLines.isEmpty, rebuiltLines.allSatisfy(hasGeometry) { return rebuiltLines }
+        // Last resort: select by the rectangle the selection covers.
+        return selection.pages.flatMap { page -> [PDFSelection] in
+            let b = selection.bounds(for: page)
+            guard isUsable(b),
+                  let again = page.selection(for: b.insetBy(dx: 0.5, dy: min(b.height * 0.25, 2)))
+            else { return [] }
+            return again.selectionsByLine().filter(hasGeometry)
+        }
+    }
+
+    /// The table cell at `point`, as text: a shaded cell (e.g. `\\cellcolor`) by its background,
+    /// anywhere inside it; otherwise by the gaps around the word there (`cell(at:on:)`).
+    static func cellSelection(at point: CGPoint, on page: PDFPage) -> PDFSelection? {
+        if let rect = shadedArea(at: point, on: page),
+           let selection = page.selection(for: rect.insetBy(dx: 0.5, dy: 0.5)),
+           !(selection.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !lines(of: selection).isEmpty {
+            return selection
+        }
+        return cell(at: point, on: page)
+    }
+
+    /// The bounds (page space) of the area of uniform, non-white background colour around
+    /// `point`, found by rendering the page near it and filling outward from the point. Glyphs
+    /// in the area are holes in the fill and do not matter for its bounds. Nil on white, or if
+    /// the area is not a small box (e.g. a large coloured figure).
+    static func shadedArea(at point: CGPoint, on page: PDFPage) -> CGRect? {
+        let scale: CGFloat = 4
+        let region = CGRect(x: point.x - 90, y: point.y - 25, width: 180, height: 50)
+            .intersection(page.bounds(for: .mediaBox))
+        let width = Int(region.width * scale), height = Int(region.height * scale)
+        guard page.rotation == 0, width > 0, height > 0,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data
+        else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let media = page.bounds(for: .mediaBox)
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: media.minX - region.minX, y: media.minY - region.minY)
+        // Only the page's own content: a highlight must not pass for a shaded cell.
+        let showsAnnotations = page.displaysAnnotations
+        page.displaysAnnotations = false
+        page.draw(with: .mediaBox, to: context)
+        page.displaysAnnotations = showsAnnotations
+
+        // CGContext memory is top-down; y counts up from the bottom here.
+        let pixels = data.bindMemory(to: UInt8.self, capacity: width * height * 4)
+        func color(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+            let i = ((height - 1 - y) * width + x) * 4
+            return (Int(pixels[i]), Int(pixels[i + 1]), Int(pixels[i + 2]))
+        }
+        let sx = Int((point.x - region.minX) * scale), sy = Int((point.y - region.minY) * scale)
+        guard sx >= 0, sx < width, sy >= 0, sy < height else { return nil }
+        // Start on background, not on a glyph: the nearest pixel that is not dark.
+        func isDark(_ c: (Int, Int, Int)) -> Bool { c.0 + c.1 + c.2 < 3 * 140 }
+        var seed: (Int, Int)?
+        search: for r in 0..<Int(4 * scale) {
+            for dy in -r...r { for dx in -r...r where abs(dx) == r || abs(dy) == r {
+                let x = sx + dx, y = sy + dy
+                if x >= 0, x < width, y >= 0, y < height, !isDark(color(x, y)) { seed = (x, y); break search }
+            } }
+        }
+        guard let seed else { return nil }
+        let target = color(seed.0, seed.1)
+        guard target.0 + target.1 + target.2 < 3 * 250 else { return nil }   // white: no shading
+        func matches(_ c: (Int, Int, Int)) -> Bool {
+            abs(c.0 - target.0) <= 6 && abs(c.1 - target.1) <= 6 && abs(c.2 - target.2) <= 6
+        }
+        var visited = [Bool](repeating: false, count: width * height)
+        var stack = [seed]
+        visited[seed.1 * width + seed.0] = true
+        var minX = seed.0, maxX = seed.0, minY = seed.1, maxY = seed.1
+        while let (x, y) = stack.popLast() {
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
+            where nx >= 0 && nx < width && ny >= 0 && ny < height && !visited[ny * width + nx] {
+                visited[ny * width + nx] = true
+                if matches(color(nx, ny)) { stack.append((nx, ny)) }
+            }
+        }
+        // Touching the rendered region's edge: not a cell-sized box.
+        guard minX > 0, minY > 0, maxX < width - 1, maxY < height - 1 else { return nil }
+        let rect = CGRect(x: region.minX + CGFloat(minX) / scale, y: region.minY + CGFloat(minY) / scale,
+                          width: CGFloat(maxX - minX + 1) / scale, height: CGFloat(maxY - minY + 1) / scale)
+        return rect.width >= 3 && rect.height >= 3 ? rect : nil
+    }
+
+    /// The table cell at `point`: the word there, extended left and right over word spaces up to
+    /// the wider gaps between columns. Nil unless the line is a table row: one of its wide gaps
+    /// must stay empty in the rows just above and below (in running text, wide gaps are
+    /// sentence spaces with text above and below them), so a click in running text picks nothing.
+    static func cell(at point: CGPoint, on page: PDFPage) -> PDFSelection? {
+        func isBlank(_ s: PDFSelection) -> Bool {
+            (s.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        func isBullet(_ s: PDFSelection) -> Bool {
+            let text = (s.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && text.count <= 2 && text.allSatisfy { "•◦‣▪▸∙·*–—-".contains($0) }
+        }
+        guard let word = page.selectionForWord(at: point), !isBlank(word) else { return nil }
+        let base = word.bounds(for: page)
+        guard isUsable(base), base.insetBy(dx: -1, dy: -1).contains(point) else { return nil }
+
+        /// The word (or space) just beyond `r` on that side, on the clicked line.
+        func neighbor(_ right: Bool, of r: CGRect) -> (PDFSelection, CGRect)? {
+            let x = right ? r.maxX + 0.5 : r.minX - 0.5
+            guard let next = page.selectionForWord(at: CGPoint(x: x, y: base.midY)) else { return nil }
+            let b = next.bounds(for: page)
+            guard isUsable(b), min(b.maxY, base.maxY) - max(b.minY, base.minY) > base.height * 0.5,
+                  right ? b.maxX > r.maxX + 0.1 : b.minX < r.minX - 0.1 else { return nil }
+            return (next, b)
+        }
+        /// Wider than a word space, relative to the line height (a space's bounds span the line).
+        func isWide(_ gap: CGRect) -> Bool { gap.width > gap.height * 0.65 }
+        /// Not spanned by a word in the rows just above and below, as a column gap.
+        func isAligned(_ gap: CGRect) -> Bool {
+            ![1.0, 1.2, 1.45, -1.0, -1.2, -1.45].contains { step in
+                let probe = CGPoint(x: gap.midX, y: gap.midY + gap.height * step)
+                guard let word = page.selectionForWord(at: probe), !isBlank(word) else { return false }
+                return word.bounds(for: page).insetBy(dx: -0.5, dy: -0.5).contains(probe)
+            }
+        }
+        /// The gap after a list bullet at the start of a line is aligned like a column, but is not one.
+        func followsBullet(_ gap: CGRect) -> Bool {
+            guard let (label, lb) = neighbor(false, of: gap), isBullet(label),
+                  let line = page.selectionForLine(at: CGPoint(x: lb.midX, y: lb.midY)) else { return false }
+            return lb.minX - line.bounds(for: page).minX < 1
+        }
+
+        let merged = (word.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).contains(where: \.isWhitespace)
+        var rect = base
+        var edges: [CGRect] = []   // the wide gaps the cell ends at
+        if !merged {
+            for right in [true, false] {
+                for _ in 0..<64 {
+                    guard let (next, b) = neighbor(right, of: rect) else { break }
+                    if !isBlank(next) {
+                        rect = rect.union(b)   // e.g. punctuation right after the word
+                        continue
+                    }
+                    if isWide(b) {
+                        if !followsBullet(b) { edges.append(b) }
+                        break
+                    }
+                    guard let (after, ab) = neighbor(right, of: b), !isBlank(after) else { break }
+                    rect = rect.union(ab)
+                }
+            }
+            guard !edges.isEmpty else { return nil }
+        }
+
+        // Is the line a table row? Check the cell's own edges first, then the rest of the row.
+        var isRow = edges.contains(where: isAligned)
+        if !isRow {
+            scan: for right in [true, false] {
+                var r = rect
+                for _ in 0..<200 {
+                    guard let (next, b) = neighbor(right, of: r) else { break }
+                    if isBlank(next), isWide(b), !followsBullet(b), isAligned(b) { isRow = true; break scan }
+                    r = b
+                }
+            }
+        }
+        guard isRow else { return nil }
+        if merged {
+            // PDFKit sometimes takes a whole row of numbers for one word.
+            return part(of: base, at: point, on: page)
+        }
+        return page.selection(for: rect.insetBy(dx: 0.5, dy: min(rect.height * 0.25, 2)))
+    }
+
+    /// The part of a "word" PDFKit took for one although it spans several table cells: the run of
+    /// glyphs at `point`, split where the glyphs are far apart. Glyph positions come from
+    /// selecting small rectangles (a rectangle selects the glyphs whose centre it contains), as
+    /// the page's character bounds can be wrong.
+    private static func part(of word: CGRect, at point: CGPoint, on page: PDFPage) -> PDFSelection? {
+        let band = CGRect(x: 0, y: word.midY - word.height * 0.2, width: 0.5, height: word.height * 0.4)
+        var centers: [CGFloat] = []
+        for x in stride(from: word.minX, through: word.maxX, by: 0.25) {
+            let probe = band.offsetBy(dx: x - 0.25, dy: 0)
+            let text = page.selection(for: probe)?.string ?? ""
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if let last = centers.last, x - last < 0.6 { continue }   // the same glyph
+            centers.append(x)
+        }
+        let groups = centers.reduce(into: [[CGFloat]]()) { groups, x in
+            if let last = groups.last?.last, x - last <= word.height * 0.9 {
+                groups[groups.count - 1].append(x)
+            } else {
+                groups.append([x])
+            }
+        }
+        func distance(_ g: [CGFloat]) -> CGFloat { max(g.first! - point.x, 0, point.x - g.last!) }
+        guard let group = groups.min(by: { distance($0) < distance($1) }),
+              distance(group) <= word.height * 0.6 else { return nil }
+        let rect = CGRect(x: group.first! - 1, y: word.minY + word.height * 0.25,
+                          width: group.last! - group.first! + 2, height: word.height * 0.5)
+        return page.selection(for: rect)
+    }
+
+    /// Whether the selection has a non-empty rectangle on each of its pages.
+    static func hasGeometry(_ selection: PDFSelection) -> Bool {
+        !selection.pages.isEmpty && selection.pages.allSatisfy { isUsable(selection.bounds(for: $0)) }
+    }
+
+    private static func isUsable(_ r: CGRect) -> Bool {
+        !r.isNull && !r.isInfinite && r.width > 0.5 && r.height > 0.5
+    }
+
     /// A highlight annotation covering `lines` (one selection per typeset line) on `page`.
     static func makeAnnotation(lines: [PDFSelection], on page: PDFPage, color: NSColor) -> PDFAnnotation? {
         let rects = lines
@@ -513,5 +795,50 @@ enum HighlightAnchoring {
     private static func markerRect(for r: CGRect) -> CGRect {
         let h: CGFloat = r.height
         return CGRect(x: r.minX, y: r.minY - 0.10 * h, width: r.width, height: 1.32 * h)
+    }
+}
+
+nonisolated extension HighlightStore.Annotation {
+    private enum CodingKeys: String, CodingKey { case id, motivation, created, body, stylesheet, target }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let id = try c.decodeIfPresent(String.self, forKey: .id) { self.id = id }
+        motivation = try c.decodeIfPresent(String.self, forKey: .motivation) ?? motivation
+        created = try c.decodeIfPresent(String.self, forKey: .created)
+        body = try HighlightStore.decodeOneOrMany(HighlightStore.Body.self, in: c, forKey: .body)
+        stylesheet = try c.decodeIfPresent(HighlightStore.Stylesheet.self, forKey: .stylesheet)
+        target = try HighlightStore.decodeOneOrMany(HighlightStore.Target.self, in: c, forKey: .target) ?? []
+    }
+}
+
+nonisolated extension HighlightStore.Body {
+    private enum CodingKeys: String, CodingKey { case type, value, format, purpose }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try c.decodeIfPresent(String.self, forKey: .type) ?? type
+        value = try c.decode(String.self, forKey: .value)
+        format = try c.decodeIfPresent(String.self, forKey: .format) ?? format
+        purpose = try c.decodeIfPresent(String.self, forKey: .purpose) ?? purpose
+    }
+}
+
+nonisolated extension HighlightStore.Stylesheet {
+    private enum CodingKeys: String, CodingKey { case value }
+
+    init(from decoder: any Decoder) throws {
+        value = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .value)
+    }
+}
+
+nonisolated extension HighlightStore.Target {
+    private enum CodingKeys: String, CodingKey { case source, styleClass, selector }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decode(String.self, forKey: .source)
+        styleClass = try c.decodeIfPresent(String.self, forKey: .styleClass)
+        selector = try HighlightStore.decodeOneOrMany(HighlightStore.Selector.self, in: c, forKey: .selector) ?? []
     }
 }

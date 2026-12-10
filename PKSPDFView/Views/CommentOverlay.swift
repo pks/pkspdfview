@@ -8,6 +8,9 @@ import PDFKit
 final class CommentOverlayProvider: NSObject, PDFPageOverlayViewProvider {
     var onEdit: ((PDFAnnotation) -> Void)?
     var onRemove: ((PDFAnnotation) -> Void)?
+    var onRemoveHighlight: ((PDFAnnotation) -> Void)?
+    /// The page to measure text on for a shown page (see `MarkerPDFView.layoutDocument`).
+    var layoutPage: ((PDFPage) -> PDFPage)?
 
     private var views: [ObjectIdentifier: CommentOverlayView] = [:]
     /// Kept change highlights, in page space, by page.
@@ -44,14 +47,22 @@ final class CommentOverlayView: NSView {
     /// The notes in page space, for drawing and hit-testing. They depend only on the page's
     /// annotations, not on the zoom, so they are laid out again only by `updateNotes()`.
     private var notes: [Note] = []
-    /// The page's text column, which never changes for a page (extracting the text is slow).
-    private lazy var column = Self.textColumn(of: page, in: box)
+    /// The page's text lines and text column, which never change for a page (extracting the
+    /// text is slow).
+    private lazy var textLines: [CGRect] = {
+        let layout = provider?.layoutPage?(page) ?? page
+        return (layout.selection(for: box)?.selectionsByLine().map { $0.bounds(for: layout) } ?? [])
+            .filter { !$0.isNull && !$0.isInfinite && $0.width > 0 && $0.height > 0 }   // some table lines have no bounds
+    }()
+    private lazy var column = Self.textColumn(of: textLines, in: box)
     /// Kept change highlights on this page (page-space rect and its view).
     private var changeViews: [(rect: CGRect, view: SyncFlashView)] = []
 
     struct Note {
         var annotation: PDFAnnotation
         var rect: CGRect
+        /// The leader line from the note to the highlight, as corner points.
+        var leader: [CGPoint]
     }
 
     init(page: PDFPage, provider: CommentOverlayProvider) {
@@ -123,15 +134,8 @@ final class CommentOverlayView: NSView {
 
     private func draw(_ note: Note) {
         let color = MarkerColor.highlightColor(from: note.annotation.color)
-        let quads = note.annotation.quadRects.isEmpty ? [note.annotation.bounds] : note.annotation.quadRects
-        let first = quads.max { $0.maxY < $1.maxY } ?? note.annotation.bounds
-        let isLeft = note.rect.maxX <= first.minX
-
-        // Leader line from the note to the highlight's first line.
-        let lineY = note.rect.maxY - Self.padding - Self.fontSize * 0.6   // the note's first line
         let path = NSBezierPath()
-        path.move(to: CGPoint(x: isLeft ? note.rect.maxX : note.rect.minX, y: lineY))
-        path.line(to: CGPoint(x: isLeft ? first.minX : first.maxX, y: first.midY))
+        Self.appendRoundedPolyline(note.leader, to: path, radius: 1.5)
         path.lineWidth = 0.5
         color.withAlphaComponent(0.9).setStroke()
         path.stroke()
@@ -192,15 +196,64 @@ final class CommentOverlayView: NSView {
             let rect = CGRect(x: isLeft ? left.minX : right.minX, y: max(top - height, box.minY + Self.gap),
                               width: w, height: height)
             bottoms[isLeft] = rect.minY
-            result.append(Note(annotation: annotation, rect: rect))
+            result.append(Note(annotation: annotation, rect: rect,
+                               leader: leader(from: rect, isLeft: isLeft, to: first, column: column)))
         }
         return result
     }
 
+    /// A leader line from the note to the top corner of the highlight's first line that does not
+    /// cross text: along the margin to the gap above the highlighted line, along that gap and down
+    /// onto the highlight. Straight if no text lies between the margin and the highlight.
+    private func leader(from note: CGRect, isLeft: Bool, to first: CGRect,
+                        column: (minX: CGFloat, maxX: CGFloat)) -> [CGPoint] {
+        let noteY = note.maxY - Self.padding - Self.fontSize * 0.6   // the note's first line
+        let start = CGPoint(x: isLeft ? note.maxX : note.minX, y: noteY)
+        let edgeX = isLeft ? first.minX : first.maxX
+        // Text between the note and the highlight on the highlighted line.
+        let span = isLeft ? (note.maxX, first.minX - 1) : (first.maxX + 1, note.minX)
+        let lineText = textLines.filter { line in
+            line.minY < first.maxY && line.maxY > first.minY && line.maxX > span.0 && line.minX < span.1
+                && !(line.minX >= first.minX - 1 && line.maxX <= first.maxX + 1)
+        }
+        let textBetween = lineText.contains { isLeft ? $0.minX < first.minX - 2 : $0.maxX > first.maxX + 2 }
+        let marginX = isLeft ? min(column.minX, first.minX) - Self.gap / 2 : max(column.maxX, first.maxX) + Self.gap / 2
+        if !textBetween {
+            if abs(noteY - first.midY) < first.height / 2 { return [start, CGPoint(x: edgeX, y: noteY)] }
+            return [start, CGPoint(x: marginX, y: noteY), CGPoint(x: marginX, y: first.midY),
+                    CGPoint(x: edgeX, y: first.midY)]
+        }
+
+        // The gap above the highlighted line, between the margin and the highlight.
+        let top = max(first.maxY, lineText.map(\.maxY).max() ?? first.maxY)
+        let above = textLines.filter { line in
+            line.minY >= top - 0.5 && line.maxX > span.0 && line.minX < span.1
+        }.map(\.minY).min()
+        let gapY = above.map { min((top + $0) / 2, top + 4) } ?? top + 3
+        let cornerX = isLeft ? first.minX + 1 : first.maxX - 1
+        return [start, CGPoint(x: marginX, y: noteY), CGPoint(x: marginX, y: gapY),
+                CGPoint(x: cornerX, y: gapY), CGPoint(x: cornerX, y: first.maxY)]
+    }
+
+    /// Appends a polyline through `points` with rounded corners.
+    private static func appendRoundedPolyline(_ points: [CGPoint], to path: NSBezierPath, radius: CGFloat) {
+        guard let first = points.first else { return }
+        path.move(to: first)
+        for i in 1..<points.count {
+            let p = points[i]
+            if i + 1 < points.count {
+                let r = min(radius, hypot(p.x - points[i - 1].x, p.y - points[i - 1].y) / 2,
+                            hypot(points[i + 1].x - p.x, points[i + 1].y - p.y) / 2)
+                path.appendArc(from: p, to: points[i + 1], radius: r)
+            } else {
+                path.line(to: p)
+            }
+        }
+    }
+
     /// The horizontal extent of the page's body text: the union of its longer text lines
     /// (short lines such as page numbers or line numbers do not count).
-    private static func textColumn(of page: PDFPage, in box: CGRect) -> (minX: CGFloat, maxX: CGFloat) {
-        let lines = page.selection(for: box)?.selectionsByLine().map { $0.bounds(for: page) } ?? []
+    private static func textColumn(of lines: [CGRect], in box: CGRect) -> (minX: CGFloat, maxX: CGFloat) {
         let long = lines.filter { $0.width > box.width * 0.3 }
         guard let minX = long.map(\.minX).min(), let maxX = long.map(\.maxX).max() else {
             return (box.minX + box.width * 0.15, box.maxX - box.width * 0.15)
@@ -263,6 +316,10 @@ final class CommentOverlayView: NSView {
         remove.target = self
         remove.representedObject = note.annotation
         menu.addItem(remove)
+        let removeHighlight = NSMenuItem(title: "Remove Highlight", action: #selector(removeHighlightAction(_:)), keyEquivalent: "")
+        removeHighlight.target = self
+        removeHighlight.representedObject = note.annotation
+        menu.addItem(removeHighlight)
         return menu
     }
 
@@ -274,6 +331,11 @@ final class CommentOverlayView: NSView {
     @objc private func removeAction(_ sender: NSMenuItem) {
         guard let annotation = sender.representedObject as? PDFAnnotation else { return }
         provider?.onRemove?(annotation)
+    }
+
+    @objc private func removeHighlightAction(_ sender: NSMenuItem) {
+        guard let annotation = sender.representedObject as? PDFAnnotation else { return }
+        provider?.onRemoveHighlight?(annotation)
     }
 
     override func resetCursorRects() {

@@ -10,16 +10,20 @@ SwiftUI, AppKit and PDFKit; no third-party dependencies.
 - **Views**: single page (⌘1), continuous (⌘2). Zoom ⌘+ / ⌘- / ⌘0 actual size / ⌘9 fit.
 - **Arrow keys**: ↑/↓ scroll; in single-page mode they turn the page at its edge, ←/→ turn pages.
 - **Text marker** (⌃⌘H): selections become highlights in the chosen color. ⇧⌘H highlights the
-  current selection. Right-click to recolor or remove. Undo works. Saved into the PDF (⌘S or
+  current selection. In tables, a click highlights the whole cell; a drag that selects nothing
+  highlights the text inside the dragged box (e.g. a column). Works in tables with shaded cells,
+  where PDFKit's own selection has no usable shape. Right-click to recolor or remove. Undo works. Saved into the PDF (⌘S or
   autosave).
 - **Comments** (⌃⌘C): selections become highlights with a comment (⌘↩ saves). ⇧⌘C comments on
   the current selection; right-click a highlight to add, edit or remove one. Shown as notes in
-  the nearer page margin; double-click to edit. Saved in the PDF's `/Contents`.
+  the nearer page margin; double-click to edit, right-click to edit or remove the comment or
+  the whole highlight. Saved in the PDF's `/Contents`.
 - **Highlights survive recompiles** (needs SyncTeX): highlights and comments are anchored to their
   text and source line in `<name>.highlights.json`, a
   [W3C Web Annotation](https://www.w3.org/TR/annotation-model/) collection that an LLM can read.
   After a rebuild they're placed again, even if lines moved. A highlight whose text is gone is
-  kept and comes back with the text.
+  kept and comes back with the text. Changes other programs make to the sidecar (an editor, an
+  LLM) show up at once; annotations in it that are not highlights of this app are kept.
 - **Auto-reload** on change (e.g. `latexmk`), keeping page, zoom and position. Changed lines
   flash pink; with *Keep change highlights until clicked* (Settings) each stays until clicked.
 - **Remembers** page, position and zoom per file.
