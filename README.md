@@ -12,8 +12,8 @@ SwiftUI, AppKit and PDFKit; no third-party dependencies.
 - **Text marker** (⌃⌘H): selections become highlights in the chosen color. ⇧⌘H highlights the
   current selection. In tables, a click highlights the whole cell; a drag that selects nothing
   highlights the text inside the dragged box (e.g. a column). Works in tables with shaded cells,
-  where PDFKit's own selection has no usable shape. Right-click to recolor or remove. Undo works. Saved into the PDF (⌘S or
-  autosave).
+  where PDFKit's own selection has no usable shape. Right-click to recolor or remove. Undo
+  works. Saved into the PDF (⌘S or autosave).
 - **Comments** (⌃⌘C): selections become highlights with a comment (⌘↩ saves). ⇧⌘C comments on
   the current selection; right-click a highlight to add, edit or remove one. Shown as notes in
   the nearer page margin; double-click to edit, right-click to edit or remove the comment or

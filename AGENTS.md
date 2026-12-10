@@ -88,6 +88,11 @@ xcodebuild -project PKSPDFView.xcodeproj -scheme PKSPDFView -configuration Debug
     with the arrow keys in single-page mode, and the context menu.
   - Its local event monitors react only to clicks that hit the document. Hit-testing excludes
     overlays such as the find bar.
+  - With the marker on, `finishMarking` turns a drag into a highlight. It falls back in steps:
+    PDFKit's selection, the same selection on the layout page, the text inside the dragged box,
+    and for a plain click the table cell at that point (`HighlightAnchoring.cellSelection`,
+    which finds shaded cells with `shadedArea`). A press on a scroller or a margin note, or with
+    ⌘ held, marks nothing.
 - **`Views/DocumentView.swift`**: the SwiftUI window content, the toolbar, `FindBar` and toasts.
 - **`SyncTeX/`**: a native `.synctex(.gz)` parser (`SyncTeX.swift`), a gzip reader (`Gzip.swift`)
   and `EditorLauncher`.
@@ -158,6 +163,11 @@ swiftc -target arm64-apple-macos26.0 -swift-version 6 -default-isolation MainAct
   - Synthetic mouse drags don't select text in PDFKit. Set the selection in code instead.
   - Without Accessibility permission, you can't send key presses or open menus. Tell the user what
     you couldn't verify.
+- Never test against the user's own documents or sidecars. Copy the PDF (and its `.synctex.gz`
+  and `.highlights.json`) into the scratchpad and open the copy. A model that is shown a PDF
+  writes the sidecar next to it.
+- When you start a built app for a test, pass `-ApplePersistenceIgnoreState YES`. Otherwise
+  macOS reopens the user's last documents in it.
 - Remove any `UserDefaults` you set during tests (`defaults delete com.pks.pkspdfview <key>`).
 
 ## Conventions
